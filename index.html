@@ -1,0 +1,208 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Word Silhouette Mobile</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Noto+Sans+JP:wght@400;700&display=swap" rel="stylesheet">
+<style>
+html,body{margin:0;height:100%;background:#000;color:#fff;font-family:"Noto Sans JP",sans-serif;overflow:hidden;touch-action:none}
+canvas{position:fixed;inset:0;width:100vw;height:100vh;display:block}
+video{display:none}
+#start{position:fixed;inset:0;display:grid;place-items:center;text-align:center;padding:24px;background:#000;z-index:2}
+#start h1{font-size:34px;line-height:1.1;margin:0 0 8px;font-weight:700}
+#start p{margin:0 0 28px;opacity:.7;font-size:15px}
+#go{font:700 18px "Noto Sans JP",sans-serif;padding:14px 36px;border-radius:40px;border:1px solid #fff;background:#fff;color:#000;min-height:48px}
+#go:disabled{opacity:.5}
+#hint{position:fixed;left:0;right:0;bottom:calc(18px + env(safe-area-inset-bottom));text-align:center;font-size:14px;opacity:.55;z-index:1;pointer-events:none}
+#cam{position:fixed;top:calc(12px + env(safe-area-inset-top));right:12px;z-index:1;font:13px "Noto Sans JP",sans-serif;background:rgba(255,255,255,.12);color:#fff;border:0;border-radius:20px;padding:10px 14px;min-height:44px}
+</style>
+</head>
+<body>
+<div id="start">
+  <div>
+    <h1>言葉のシルエット</h1>
+    <p>Python版 Word Silhouette のスマホ版<br>Webカメラ × MediaPipe × 日本語</p>
+    <button id="go">カメラを起動</button>
+    <p id="msg" style="margin-top:18px"></p>
+  </div>
+</div>
+<canvas id="c"></canvas>
+<video id="v" playsinline muted></video>
+<div id="hint"></div>
+<button id="cam" hidden>カメラ切替</button>
+
+<script type="module">
+import { FilesetResolver, ImageSegmenter } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs";
+
+const WORDS = "言葉 ことば 人 心 夢 希望 未来 挑戦 一歩 光 声 想い 自分 仲間 笑顔 勇気 成長 出会い 明日 今日 ありがとう 大丈夫 前へ 好き 歩く 届く つながる 始まり 空 風 花 時間 記憶 物語 景色 願い 世界 あなた わたし".split(" ");
+const N = 420;
+const cv = document.getElementById("c"), ctx = cv.getContext("2d");
+const video = document.getElementById("v");
+const hint = document.getElementById("hint");
+const msg = document.getElementById("msg");
+const goBtn = document.getElementById("go");
+const camBtn = document.getElementById("cam");
+
+let W = 0, H = 0, dpr = 1, renPts = [];
+let segmenter = null, facing = "user", stream = null;
+let cover = 0, stage = 0, cells = [], maskW = 0, maskH = 0, lastTs = -1;
+
+const P = Array.from({length: N}, (_, i) => ({
+  w: WORDS[i % WORDS.length],
+  x: Math.random(), y: Math.random(),
+  tx: 0, ty: 0,
+  ax: Math.random() * 6.28, sp: 0.2 + Math.random() * 0.5,
+  s: 10 + Math.random() * 9,
+  a: 0.35 + Math.random() * 0.65
+}));
+
+function resize() {
+  dpr = Math.min(window.devicePixelRatio || 1, 2);
+  W = innerWidth; H = innerHeight;
+  cv.width = W * dpr; cv.height = H * dpr;
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  for (const p of P) { if (p.x <= 1 && p.y <= 1) { p.x *= W; p.y *= H; } }
+  buildRen();
+}
+
+// Points of the kanji 人 for stage 1
+function buildRen() {
+  const o = document.createElement("canvas");
+  o.width = W; o.height = H;
+  const g = o.getContext("2d");
+  const fs = Math.min(W, H) * 0.85;
+  g.fillStyle = "#fff"; g.textAlign = "center"; g.textBaseline = "middle";
+  g.font = `700 ${fs}px "Noto Sans JP", sans-serif`;
+  g.fillText("人", W / 2, H / 2);
+  const d = g.getImageData(0, 0, W, H).data, step = 6;
+  renPts = [];
+  for (let y = 0; y < H; y += step) for (let x = 0; x < W; x += step)
+    if (d[(y * W + x) * 4 + 3] > 128) renPts.push([x, y]);
+}
+
+async function initModel() {
+  const fileset = await FilesetResolver.forVisionTasks("https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm");
+  const opts = d => ({
+    baseOptions: { modelAssetPath: "https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_segmenter/float16/latest/selfie_segmenter.tflite", delegate: d },
+    runningMode: "VIDEO", outputConfidenceMasks: true, outputCategoryMask: false
+  });
+  try { segmenter = await ImageSegmenter.createFromOptions(fileset, opts("GPU")); }
+  catch { segmenter = await ImageSegmenter.createFromOptions(fileset, opts("CPU")); }
+}
+
+async function startCam() {
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: facing, width: { ideal: 640 }, height: { ideal: 480 } }, audio: false });
+  video.srcObject = stream;
+  await video.play();
+}
+
+// Read the person mask into a coarse grid of screen points
+function readMask(r) {
+  const m = r.confidenceMasks && r.confidenceMasks[0];
+  if (!m) return;
+  const arr = m.getAsFloat32Array();
+  maskW = m.width; maskH = m.height;
+  const gx = 40, gy = Math.round(gx * maskH / maskW);
+  const sc = Math.max(W / maskW, H / maskH);
+  const ox = (W - maskW * sc) / 2, oy = (H - maskH * sc) / 2;
+  const out = [];
+  let on = 0;
+  for (let j = 0; j < gy; j++) {
+    for (let i = 0; i < gx; i++) {
+      const mx = Math.floor((i + 0.5) * maskW / gx), my = Math.floor((j + 0.5) * maskH / gy);
+      if (arr[my * maskW + mx] > 0.6) {
+        on++;
+        const u = facing === "user" ? maskW - mx : mx;   // mirror the front camera
+        out.push([ox + u * sc, oy + my * sc]);
+      }
+    }
+  }
+  cells = out;
+  const c = on / (gx * gy);
+  cover += (c - cover) * 0.05;                        // smooth "distance"
+}
+
+function pickStage() {
+  // bigger silhouette = person is closer
+  const s = cover < 0.07 ? 0 : cover < 0.2 ? 1 : 2;
+  if (s !== stage) stage = s;
+  hint.textContent = ["もう少し近づいてください", "さらに近づくと、言葉があなたになります", "言葉が、あなたの形になりました"][stage];
+}
+
+function setTargets(t) {
+  if (stage === 0) {
+    for (const p of P) {
+      p.ax += 0.003 * p.sp;
+      p.tx = p.x + Math.cos(p.ax + t * 0.0002) * 0.6;
+      p.ty = p.y + Math.sin(p.ax * 1.3 + t * 0.00017) * 0.6;
+      if (p.tx < -40) p.tx = W + 40; if (p.tx > W + 40) p.tx = -40;
+      if (p.ty < -20) p.ty = H + 20; if (p.ty > H + 20) p.ty = -20;
+    }
+    return;
+  }
+  const pts = stage === 1 ? renPts : cells;
+  if (!pts.length) return;
+  for (let i = 0; i < N; i++) {
+    const p = P[i], q = pts[Math.floor(i * pts.length / N)];
+    p.tx = q[0] + Math.sin(t * 0.001 + i) * 3;
+    p.ty = q[1] + Math.cos(t * 0.0012 + i) * 3;
+  }
+}
+
+function draw(t) {
+  ctx.fillStyle = "rgba(0,0,0,0.28)";               // soft trails
+  ctx.fillRect(0, 0, W, H);
+  const ease = stage === 0 ? 0.02 : stage === 1 ? 0.025 : 0.06; // slow, gradual motion
+  ctx.textAlign = "center"; ctx.textBaseline = "middle";
+  for (const p of P) {
+    if (stage === 0) { p.x += (p.tx - p.x) * 1; p.y += (p.ty - p.y) * 1; }
+    else { p.x += (p.tx - p.x) * ease; p.y += (p.ty - p.y) * ease; }
+    const size = stage === 2 ? p.s * 0.8 : p.s;
+    ctx.font = `${stage ? 700 : 400} ${size}px "Noto Sans JP", sans-serif`;
+    ctx.fillStyle = `rgba(255,255,255,${stage === 2 ? Math.min(1, p.a + 0.3) : p.a})`;
+    ctx.fillText(p.w, p.x, p.y);
+  }
+}
+
+function loop() {
+  const t = performance.now();
+  if (segmenter && video.readyState >= 2 && t !== lastTs) {
+    lastTs = t;
+    segmenter.segmentForVideo(video, t, readMask);
+  }
+  pickStage();
+  setTargets(t);
+  draw(t);
+  requestAnimationFrame(loop);
+}
+
+goBtn.addEventListener("click", async () => {
+  goBtn.disabled = true;
+  try {
+    msg.textContent = "カメラを起動しています…";
+    await startCam();
+    msg.textContent = "AIモデルを読み込んでいます…";
+    await initModel();
+    document.getElementById("start").remove();
+    camBtn.hidden = false;
+    requestAnimationFrame(loop);
+  } catch (e) {
+    goBtn.disabled = false;
+    msg.textContent = "起動できませんでした：" + (e && e.message ? e.message : e) + "（HTTPSで開き、カメラを許可してください）";
+  }
+});
+
+camBtn.addEventListener("click", async () => {
+  facing = facing === "user" ? "environment" : "user";
+  try { await startCam(); } catch { facing = "user"; await startCam(); }
+});
+
+addEventListener("resize", resize);
+resize();
+document.fonts.ready.then(buildRen);
+</script>
+</body>
+</html>
