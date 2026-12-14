@@ -45,7 +45,7 @@ const msg = document.getElementById("msg");
 const goBtn = document.getElementById("go");
 const camBtn = document.getElementById("cam");
 
-let W = 0, H = 0, dpr = 1, renPts = [];
+let W = 0, H = 0, dpr = 1;
 let segmenter = null, facing = "user", stream = null;
 let cover = 0, stage = 0, cells = [], maskW = 0, maskH = 0, lastTs = -1;
 
@@ -64,22 +64,6 @@ function resize() {
   cv.width = W * dpr; cv.height = H * dpr;
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   for (const p of P) { if (p.x <= 1 && p.y <= 1) { p.x *= W; p.y *= H; } }
-  buildRen();
-}
-
-// Points of the kanji 人 for stage 1
-function buildRen() {
-  const o = document.createElement("canvas");
-  o.width = W; o.height = H;
-  const g = o.getContext("2d");
-  const fs = Math.min(W, H) * 0.85;
-  g.fillStyle = "#fff"; g.textAlign = "center"; g.textBaseline = "middle";
-  g.font = `700 ${fs}px "Noto Sans JP", sans-serif`;
-  g.fillText("人", W / 2, H / 2);
-  const d = g.getImageData(0, 0, W, H).data, step = 6;
-  renPts = [];
-  for (let y = 0; y < H; y += step) for (let x = 0; x < W; x += step)
-    if (d[(y * W + x) * 4 + 3] > 128) renPts.push([x, y]);
 }
 
 async function initModel() {
@@ -127,9 +111,9 @@ function readMask(r) {
 
 function pickStage() {
   // bigger silhouette = person is closer
-  const s = cover < 0.07 ? 0 : cover < 0.2 ? 1 : 2;
+  const s = cover < 0.1 ? 0 : 2;
   if (s !== stage) stage = s;
-  hint.textContent = ["もう少し近づいてください", "さらに近づくと、言葉があなたになります", "言葉が、あなたの形になりました"][stage];
+  hint.textContent = stage === 0 ? "近づくと、言葉があなたの形になります" : "言葉が、あなたの形になりました";
 }
 
 function setTargets(t) {
@@ -143,7 +127,7 @@ function setTargets(t) {
     }
     return;
   }
-  const pts = stage === 1 ? renPts : cells;
+  const pts = cells;
   if (!pts.length) return;
   for (let i = 0; i < N; i++) {
     const p = P[i], q = pts[Math.floor(i * pts.length / N)];
@@ -155,7 +139,7 @@ function setTargets(t) {
 function draw(t) {
   ctx.fillStyle = "rgba(0,0,0,0.28)";               // soft trails
   ctx.fillRect(0, 0, W, H);
-  const ease = stage === 0 ? 0.02 : stage === 1 ? 0.025 : 0.06; // slow, gradual motion
+  const ease = 0.04; // slow, gradual motion
   ctx.textAlign = "center"; ctx.textBaseline = "middle";
   for (const p of P) {
     if (stage === 0) { p.x += (p.tx - p.x) * 1; p.y += (p.ty - p.y) * 1; }
@@ -202,7 +186,6 @@ camBtn.addEventListener("click", async () => {
 
 addEventListener("resize", resize);
 resize();
-document.fonts.ready.then(buildRen);
 </script>
 </body>
 </html>
